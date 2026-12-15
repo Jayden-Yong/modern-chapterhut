@@ -2,7 +2,8 @@
 
 # This is NOT the Next.js you know
 
-This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` before writing any code. Heed deprecation notices.
+This version has breaking changes — APIs, conventions, file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` before writing any code. Heed deprecation notices.
+
 <!-- END:nextjs-agent-rules -->
 
 # ChapterHut — Project Reference
@@ -11,8 +12,8 @@ Cozy storefront for novels + light reading/blog. Personal project, early stage.
 
 ## Stack
 
-- Next.js 16.4.2 (App Router) + React 19.3.0 + TypeScript (`package.json`)
-- Node 24 LTS (`.nvmrc`) — one pin, read by CI, the image and any local `nvm use`
+- Next.js 16.5.1 (App Router) + React 19.3.1 + TypeScript 6.0.3 (`package.json`)
+- Node 26 (`.nvmrc`, `Dockerfile`, `@types/node@^26`) — keep all three on one major
 - Tailwind CSS v4 (`@import "tailwindcss"` in `src/ui/globals.css:1`)
 - `lucide-react` icons, `next-themes` for dark mode (see Gotchas)
 - Postgres 18 through Drizzle ORM (`drizzle-orm` + `pg`) — schema in `src/lib/database/`, migrations in `drizzle/`
@@ -24,7 +25,7 @@ Cozy storefront for novels + light reading/blog. Personal project, early stage.
 - `npm run build` / `npm start` — production build/serve
 - `npm run lint` — ESLint (`eslint-config-next`), `--max-warnings=0` so local matches CI
 - `npm run format` / `npm run format:check` — prettier (write / verify)
-- `npm run db:generate` / `db:migrate` / `db:seed` — generate a migration, apply it, insert the fixture rows
+- `npm run db:generate` / `db:migrate` / `db:seed` — generate a migration, apply it, insert the fixture rows. They read `DATABASE_URL` from `.env` (gitignored); the dev compose interpolates `POSTGRES_PASSWORD` from the same file
 - `docker compose -f docker-compose.dev.yml up -d` — local Postgres 18 for development only
 - `docker build -t modern-chapterhut .` — production image (3 stages, standalone runtime)
 - `docker compose up --build` — the same image, joined to the external `coolify` network
@@ -56,7 +57,7 @@ src/
     constants/
       novel-status.ts   # NOVEL_STATUS_VALUES (as const) + NovelStatus derived from it
     models/
-      novel.ts          # Novel — NovelStatus re-exported from constants
+      novel.ts          # Novel — NovelStatus comes from constants/novel-status.ts
     contracts/
       novel-repository.ts  # NovelRepository — the port (interfaces only)
     database/
@@ -86,15 +87,15 @@ Repo root, deploy-shaped:
 
 ```
 next.config.ts     # `output: "standalone"` — what makes a slim runtime image possible
-Dockerfile         # deps -> builder -> runner, node:24-alpine, runs as the `nextjs` user
+Dockerfile         # deps -> builder -> runner, node:26-alpine, runs as the `nextjs` user
 .dockerignore      # excludes node_modules/.next/.git — must NOT exclude public/
 docker-compose.yml # app only; joins the external `coolify` network
 docker-compose.dev.yml # local Postgres 18 for development; never deployed
 drizzle.config.ts  # drizzle-kit: schema, out, dialect; url from DIRECT_URL ?? DATABASE_URL
 drizzle/           # generated SQL migrations + meta/ — COMMITTED, never gitignored
-.nvmrc             # 24 — the Node pin CI reads via `node-version-file:`
+.nvmrc             # 26 — the Node pin CI reads via `node-version-file:`
 .prettierrc.json   # tabWidth 4 — the one setting that preserves the hand-written style
-.prettierignore    # package*.json (npm owns them), *.yml/*.svg (see Gotchas 11)
+.prettierignore    # package*.json (npm owns them), *.yml/*.svg, /drizzle (drizzle-kit owns them); see Gotchas 11
 .pre-commit-config.yaml # generic hooks + local prettier/eslint, so pins live in devDependencies
 .github/workflows/ # ci.yml (lint/types/build), docker.yml (build gate), security.yml (weekly audit)
 .github/dependabot.yml # weekly npm / github-actions / docker dependency PRs
@@ -133,11 +134,18 @@ which is the point: a prerendered `/store` means the image build needs a live da
 
 Node comes from `.nvmrc` in every job via `node-version-file:` — bump that one file, never the
 workflows one by one. Dependabot opens weekly PRs for npm, the Actions and the Docker base image,
-all labelled `dependencies`.
+all labelled `dependencies`, grouping `next`/`eslint-config-next`,
+`react`/`react-dom`/`@types/react*` and `tailwindcss`/`@tailwindcss/*` so lockstep families
+move together (`.github/dependabot.yml`). The tailwind group exists because core and the
+postcss plugin publish from one monorepo at one version: split, they arrive as two PRs that must
+land core-first, and the skew they leave behind is invisible to `lint`, `types` and `build`.
 
-`npm audit fix` cannot move the pinned `next` — the pin _is_ the declared range. Security bumps
+`npm audit fix` cannot move exact-pinned packages (`next`, `eslint-config-next`, `react`,
+`react-dom`, `prettier`, `typescript`) — the pin _is_ the declared range. Security bumps for Next
 land as `npm install next@<latest> eslint-config-next@<latest> --save-exact`, then `npm audit fix`
-for what is left underneath.
+for what is left underneath. TypeScript is exact-pinned at `6.0.3` so a compiler major never
+arrives via a routine update; TypeScript 7.x remains deferred until `typescript-eslint` ships
+stable 7.1+ support and `tsserver` editor support is assessed.
 
 ## Routes
 
@@ -160,8 +168,8 @@ for what is left underneath.
 - `src/lib/database/schema.ts`: `novelsTable` (camelCase keys, snake_case columns) and `NovelRow = typeof novelsTable.$inferSelect`
 - `src/lib/database/transformers/novel-transformer.ts`: `toNovel` (row -> model), `toNovelRow` (model -> row), `toNovels` — the only place the two shapes meet. Returning a Drizzle row straight from a repository deletes this boundary by accident
 - `src/lib/repositories/novels.ts`: `Novels` takes the `Database` client and queries through the transformer
-- Which implementation is live is decided in exactly one place: `getNovelRepository()` (`src/lib/repositories/index.ts:9`)
-- `src/lib/placeholder-data.ts:1-38` is the **seed source** now — `src/lib/database/seed.ts` inserts it, idempotently. No component may import it (Gotcha 6)
+- Which implementation is live is decided in exactly one place: `getNovelRepository()` (`src/lib/repositories/index.ts:7`)
+- `src/lib/placeholder-data.ts:1-39` is the **seed source** now — `src/lib/database/seed.ts` inserts it, idempotently. No component may import it (Gotcha 6)
 
 ## Gotchas — Do Not Reintroduce
 
@@ -197,23 +205,5 @@ for what is left underneath.
     prettier — see `.prettierignore`. npm owns the package files at 2-space, YAML keeps
     `mcp-server`'s hand-written idiom, and prettier 3 has **no SVG parser** (it errors on an SVG
     rather than skipping it). Adding any of them to a prettier glob turns `format:check`, and the
-    lint job with it, red for files nobody meant to touch.
-
-# Layout Spacing and Alignment Guidelines
-
-To maintain visual consistency and avoid layout bugs (such as squeezed mobile grids, inconsistent spacing, or cropped media elements):
-
-1. **Responsive Grid Spanning (Mobile-First)**
-    - Always define grid layouts mobile-first. If a grid is declared, ensure column spans are defined for all breakpoints (e.g., `col-span-1 md:col-span-3`) to prevent elements from defaulting to a single-column layout on mobile.
-
-2. **Consistent Layout Padding**
-    - When organizing multiple columns/blocks side-by-side or stacked, apply matching padding (e.g., `p-6 md:p-8`) across sibling blocks to keep the text and image boundaries aligned consistently with outer card borders.
-
-3. **Absolute Elements & Padding Bounds (Next.js `<Image fill />`)**
-    - Next.js's `<Image fill />` uses absolute positioning and ignores the parent's padding, which can lead to layout clipping or uneven gaps.
-    - To make the image respect padding bounds while keeping its size dynamically maximized:
-        - Add padding (e.g., `p-6 md:p-8`) to the grid/column cell wrapper.
-        - Insert a relative inner wrapper (`w-full h-48 md:h-full min-h-[150px]`) inside the padded cell to house the `<Image fill className="object-contain" />`.
-
-4. **Sibling Spacing Utilities (`space-y-*`)**
-    - Never apply flex sibling spacing (e.g. `space-y-*`) directly to elements with single children (e.g., `<h3>{title}</h3>`). Use margin utilities (`mb-*`) on the element itself, or place the `space-y-*` utility on the parent container.
+    lint job with it, red for files nobody meant to touch. `/drizzle` is ignored for the same
+    reason — drizzle-kit owns those files, or every `db:generate` fights `format:check`.
