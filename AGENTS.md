@@ -24,7 +24,7 @@ Cozy storefront for novels + light reading/blog. Personal project, early stage.
 - `npm run lint` — ESLint (`eslint-config-next`), `--max-warnings=0` so local matches CI
 - `npm run format` / `npm run format:check` — prettier (write / verify)
 - `docker build -t modern-chapterhut .` — production image (3 stages, standalone runtime)
-- `docker compose up --build` — the same image, joined to the external `coolify` network
+- `docker compose up --build` — app + Postgres 18, joined to the external `coolify` network; needs `POSTGRES_PASSWORD` and `DATABASE_URL` in the environment
 
 ## Workflow
 
@@ -77,7 +77,7 @@ Repo root, deploy-shaped:
 next.config.ts     # `output: "standalone"` — what makes a slim runtime image possible
 Dockerfile         # deps -> builder -> runner, node:26-alpine, runs as the `nextjs` user
 .dockerignore      # excludes node_modules/.next/.git — must NOT exclude public/
-docker-compose.yml # app only; joins the external `coolify` network
+docker-compose.yml # app + Postgres 18; joins the external `coolify` network; no published DB ports
 .nvmrc             # 26 — the Node pin CI reads via `node-version-file:`
 .prettierrc.json   # tabWidth 4 — the one setting that preserves the hand-written style
 .prettierignore    # package*.json (npm owns them), *.yml/*.svg (see Gotchas 10)
