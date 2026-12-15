@@ -2,7 +2,8 @@
 
 # This is NOT the Next.js you know
 
-This version has breaking changes — APIs, conventions, and file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` before writing any code. Heed deprecation notices.
+This version has breaking changes — APIs, conventions, file structure may all differ from your training data. Read the relevant guide in `node_modules/next/dist/docs/` before writing any code. Heed deprecation notices.
+
 <!-- END:nextjs-agent-rules -->
 
 # ChapterHut — Project Reference
@@ -11,10 +12,11 @@ Cozy storefront for novels + light reading/blog. Personal project, early stage.
 
 ## Stack
 
-- Next.js 16.4.6 (App Router) + React 19.3.1 + TypeScript 6.0.3 (`package.json`)
+- Next.js 16.5.1 (App Router) + React 19.3.1 + TypeScript 6.0.3 (`package.json`)
 - Node 26 (`.nvmrc`, `Dockerfile`, `@types/node@^26`) — keep all three on one major
 - Tailwind CSS v4 (`@import "tailwindcss"` in `src/ui/globals.css:1`)
 - `lucide-react` icons, `next-themes` for dark mode (see Gotchas)
+- Postgres 18 through Drizzle ORM (`drizzle-orm` + `pg`) — schema in `src/lib/database/`, migrations in `drizzle/`
 - Fonts via `next/font/google`: Poppins + Lusitana (`src/ui/fonts.ts:1-11`)
 
 ## Commands
@@ -23,6 +25,8 @@ Cozy storefront for novels + light reading/blog. Personal project, early stage.
 - `npm run build` / `npm start` — production build/serve
 - `npm run lint` — ESLint (`eslint-config-next`), `--max-warnings=0` so local matches CI
 - `npm run format` / `npm run format:check` — prettier (write / verify)
+- `npm run db:generate` / `db:migrate` / `db:seed` — generate a migration, apply it, insert the fixture rows. They read `DATABASE_URL` from `.env` (gitignored); the dev compose interpolates `POSTGRES_PASSWORD` from the same file
+- `docker compose -f docker-compose.dev.yml up -d` — local Postgres 18 for development only
 - `docker build -t modern-chapterhut .` — production image (3 stages, standalone runtime)
 - `docker compose up --build` — the same image, joined to the external `coolify` network
 
@@ -50,13 +54,21 @@ src/
       page.tsx          # /store: novel list, read through the repository
     favicon.ico / icon.png / apple-icon.png / manifest.webmanifest
   lib/
+    constants/
+      novel-status.ts   # NOVEL_STATUS_VALUES (as const) + NovelStatus derived from it
     models/
-      novel.ts          # Novel + NovelStatus
+      novel.ts          # Novel — NovelStatus comes from constants/novel-status.ts
     contracts/
       novel-repository.ts  # NovelRepository — the port (interfaces only)
-    placeholder-data.ts # fixture: Novel[] (exported, typed)
+    database/
+      schema.ts         # novelsTable, NovelRow, novel_status enum
+      client.ts         # server-only pool -> drizzle db, type Database
+      seed.ts           # inserts the fixture rows, idempotently
+      transformers/
+        novel-transformer.ts  # toNovel / toNovelRow / toNovels — the row <-> model seam
+    placeholder-data.ts # fixture: Novel[] — the SEED source now, not a runtime source
     repositories/
-      novels.ts         # Novels — the fixture-backed adapter
+      novels.ts         # Novels — reads Postgres through the transformer
       index.ts          # getNovelRepository() — the only swap point
   ui/
     components/
@@ -78,9 +90,12 @@ next.config.ts     # `output: "standalone"` — what makes a slim runtime image 
 Dockerfile         # deps -> builder -> runner, node:26-alpine, runs as the `nextjs` user
 .dockerignore      # excludes node_modules/.next/.git — must NOT exclude public/
 docker-compose.yml # app only; joins the external `coolify` network
+docker-compose.dev.yml # local Postgres 18 for development; never deployed
+drizzle.config.ts  # drizzle-kit: schema, out, dialect; url from DIRECT_URL ?? DATABASE_URL
+drizzle/           # generated SQL migrations + meta/ — COMMITTED, never gitignored
 .nvmrc             # 26 — the Node pin CI reads via `node-version-file:`
 .prettierrc.json   # tabWidth 4 — the one setting that preserves the hand-written style
-.prettierignore    # package*.json (npm owns them), *.yml/*.svg (see Gotchas 10)
+.prettierignore    # package*.json (npm owns them), *.yml/*.svg, /drizzle (drizzle-kit owns them); see Gotchas 11
 .pre-commit-config.yaml # generic hooks + local prettier/eslint, so pins live in devDependencies
 .github/workflows/ # ci.yml (lint/types/build), docker.yml (build gate), security.yml (weekly audit)
 .github/dependabot.yml # weekly npm / github-actions / docker dependency PRs
@@ -105,12 +120,17 @@ Run the same set locally before pushing:
 npm ci && npm run lint && npm run format:check && npx tsc --noEmit && npm run build
 ```
 
-The `build` job then asserts the **prerender invariant**, because a green build is not evidence
-that data reached the page — a route can flip to dynamic rendering with the build output unchanged:
+The `build` job then asserts the **dynamic-rendering invariant**, because a green build says
+nothing about how a route renders — and `/store` must not be prerendered, since the build runs
+with no database:
 
-- `.next/standalone/server.js` exists
-- `.next/server/app/store.meta` still carries `"x-nextjs-prerender": "1"`
-- `.next/server/app/store.html` still contains at least one `NOV-###` row
+- `.next/standalone/server.js` exists, alongside `.next/standalone/node_modules`
+- `.next/server/app/store/page.js` exists — the route compiled at all
+- `.next/server/app/store.html` does **not** exist
+- `.next/server/app/store.meta` does **not** exist
+
+Delete `export const dynamic = "force-dynamic"` from `src/app/store/page.tsx` and this job fails,
+which is the point: a prerendered `/store` means the image build needs a live database.
 
 Node comes from `.nvmrc` in every job via `node-version-file:` — bump that one file, never the
 workflows one by one. Dependabot opens weekly PRs for npm, the Actions and the Docker base image,
@@ -130,7 +150,7 @@ stable 7.1+ support and `tsserver` editor support is assessed.
 ## Routes
 
 - `/` — `src/app/page.tsx:8-34`: centered hero (`font-poppins`), `next/image` hero, 2x `<HomeCard invertOrder={false|true}>`
-- `/store` — `src/app/store/page.tsx:3-4`: async Server Component; `await getNovelRepository().findAll()`, then renders each novel (name, status, and id · author · date). Statically prerendered.
+- `/store` — `src/app/store/page.tsx:8-9`: async Server Component with `force-dynamic`; `await getNovelRepository().findAll()` reads Postgres through the transformer, then renders each novel (name, status, and id · author · date). Rendered per request — see Gotcha 9.
 - Root layout `src/app/layout.tsx:12-27`: `<html class={poppins.variable lusitana.variable}>`, `<ThemeProvider>`, `<Navbar/>`, content wrapper `grow container mx-auto px-4 md:px-20 py-6`
 
 ## UI / Theming Conventions
@@ -143,10 +163,13 @@ stable 7.1+ support and `tsserver` editor support is assessed.
 
 ## Data
 
-- `Novel` in `src/lib/models/novel.ts:3-9` (`NovelStatus` at `:1`): `{id, novel_name, author_id, status, date_created}`
-- `NovelRepository` in `src/lib/contracts/novel-repository.ts:3-7`: `findAll()`, `findById(id)`, `findByAuthor(authorId)` — all `Promise`-returning, so the storage can change behind them without touching a caller
-- `src/lib/placeholder-data.ts:1-38`: 5 sample novels typed as `Novel[]`, reached **only** through `NovelRepository` — a component must never import the array. `/store` is the worked example
-- Which implementation is live is decided in exactly one place: `getNovelRepository()` (`src/lib/repositories/index.ts:6`)
+- `Novel` in `src/lib/models/novel.ts:3-9`: `{id, novel_name, author_id, status, date_created}`. `NovelStatus` lives in `src/lib/constants/novel-status.ts:3` and is derived from `NOVEL_STATUS_VALUES` — one `as const` array feeds the TS union, the `pgEnum` and the Postgres type, so a new status is one line
+- `NovelRepository` in `src/lib/contracts/novel-repository.ts:3-7`: `findAll()`, `findById(id)`, `findByAuthor(authorId)` — untouched by the move to Postgres, which is the whole point of the port
+- `src/lib/database/schema.ts`: `novelsTable` (camelCase keys, snake_case columns) and `NovelRow = typeof novelsTable.$inferSelect`
+- `src/lib/database/transformers/novel-transformer.ts`: `toNovel` (row -> model), `toNovelRow` (model -> row), `toNovels` — the only place the two shapes meet. Returning a Drizzle row straight from a repository deletes this boundary by accident
+- `src/lib/repositories/novels.ts`: `Novels` takes the `Database` client and queries through the transformer
+- Which implementation is live is decided in exactly one place: `getNovelRepository()` (`src/lib/repositories/index.ts:7`)
+- `src/lib/placeholder-data.ts:1-39` is the **seed source** now — `src/lib/database/seed.ts` inserts it, idempotently. No component may import it (Gotcha 6)
 
 ## Gotchas — Do Not Reintroduce
 
@@ -156,8 +179,9 @@ stable 7.1+ support and `tsserver` editor support is assessed.
 4. `Cart (0)` in Navbar desktop/mobile is hardcoded static.
 5. Brand link in Navbar points to `/store` (`Navbar.tsx:35`), not `/` — intentional? Verify before changing.
 6. Data access goes through `NovelRepository`. Never import `placeholder-data.ts` from a
-   component — pointing a page at the array re-couples the UI to the fixture and defeats the
-   layer. Swap implementations in `repositories/index.ts` only.
+   component — it is the seed source now, and pointing a page at the array re-couples the UI to
+   a fixture the database no longer tracks. Swap implementations in `repositories/index.ts`
+   only.
 7. Contracts live in `src/lib/contracts/<thing>.ts`; implementations live in their layer folder
    (`src/lib/repositories/`, later `src/lib/services/`). The dependency runs one way — an adapter
    imports a port, never the reverse — and the path never repeats the concept
@@ -168,30 +192,18 @@ stable 7.1+ support and `tsserver` editor support is assessed.
    stage are the only thing that puts them there — drop either and every asset 404s while
    `docker build` still reports success. When a change misses in the image, check those two lines
    before anything else, and remember `next.config.ts` must keep `output: "standalone"`.
-9. `/store` is statically prerendered, so `npm run build` **executes** its data access — inside the
-   container too. That is invisible while `NovelRepository` reads a fixture, and it becomes a
-   build-time database dependency the day a real database sits behind the port.
-10. `package.json`, `package-lock.json`, `*.yml`/`*.yaml` and `*.svg` are deliberately outside
+9. `/store` is `force-dynamic` (`src/app/store/page.tsx:6`) because its data access hits Postgres.
+   A statically prerendered route would run that query during `npm run build` — in CI, where no
+   database exists, and inside the Docker image, where Coolify builds before compose has started
+   Postgres. Removing the export reintroduces both failures; the build job's assertion is what
+   catches it.
+10. `src/lib/database/client.ts` opens with `import "server-only"` — keep it first and keep
+    `server-only` in `dependencies`. It turns an accidental client-component import into a build
+    error instead of shipping `DATABASE_URL` to the browser. `pg` and `drizzle-orm/node-postgres`
+    belong only in `client.ts` and `seed.ts`, never in a page or a component.
+11. `package.json`, `package-lock.json`, `*.yml`/`*.yaml` and `*.svg` are deliberately outside
     prettier — see `.prettierignore`. npm owns the package files at 2-space, YAML keeps
     `mcp-server`'s hand-written idiom, and prettier 3 has **no SVG parser** (it errors on an SVG
     rather than skipping it). Adding any of them to a prettier glob turns `format:check`, and the
-    lint job with it, red for files nobody meant to touch.
-
-# Layout Spacing and Alignment Guidelines
-
-To maintain visual consistency and avoid layout bugs (such as squeezed mobile grids, inconsistent spacing, or cropped media elements):
-
-1. **Responsive Grid Spanning (Mobile-First)**
-    - Always define grid layouts mobile-first. If a grid is declared, ensure column spans are defined for all breakpoints (e.g., `col-span-1 md:col-span-3`) to prevent elements from defaulting to a single-column layout on mobile.
-
-2. **Consistent Layout Padding**
-    - When organizing multiple columns/blocks side-by-side or stacked, apply matching padding (e.g., `p-6 md:p-8`) across sibling blocks to keep the text and image boundaries aligned consistently with outer card borders.
-
-3. **Absolute Elements & Padding Bounds (Next.js `<Image fill />`)**
-    - Next.js's `<Image fill />` uses absolute positioning and ignores the parent's padding, which can lead to layout clipping or uneven gaps.
-    - To make the image respect padding bounds while keeping its size dynamically maximized:
-        - Add padding (e.g., `p-6 md:p-8`) to the grid/column cell wrapper.
-        - Insert a relative inner wrapper (`w-full h-48 md:h-full min-h-[150px]`) inside the padded cell to house the `<Image fill className="object-contain" />`.
-
-4. **Sibling Spacing Utilities (`space-y-*`)**
-    - Never apply flex sibling spacing (e.g. `space-y-*`) directly to elements with single children (e.g., `<h3>{title}</h3>`). Use margin utilities (`mb-*`) on the element itself, or place the `space-y-*` utility on the parent container.
+    lint job with it, red for files nobody meant to touch. `/drizzle` is ignored for the same
+    reason — drizzle-kit owns those files, or every `db:generate` fights `format:check`.
